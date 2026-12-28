@@ -1,0 +1,1094 @@
+---
+title: "Migration Efficiencies"
+subtitle: "Source: ACS 2023"
+author: "Daniel Ramirez Villasenor"
+date: today
+date-format: "08 21, 2026"
+execute:
+  error: true
+format:   
+  html:
+    embed-resources: true 
+    toc: true      
+    code-fold: true 
+    code-overflow: wrap
+    number-sections: true
+---
+
+# Objectives and setup
+
+## Objectives
+
+- Explore a new measure, migration efficiency, that standardizes state netmigration for total flows (the sum of the flows in and out of each state)
+  - allows clearer comparisons of migration effects across spatial units of different populations (larger populations will have greater total flows)
+  - this script goes into greater depth on the definition of migration efficiency than in the slides, including the definition of additional measures, such as national migration efficiency\
+- Illustrate a state migration efficiency analysis by subgroups: race
+  - This will guide you in doing the same group analysis for education in assignment 4
+- Shows you how to define and use a function for coding efficiency
+  - reduces size of scripts
+  - no cutting and pasting errors
+  - change the code once in the function to change all uses of that function
+
+## Setup code
+
+- Loads libraries, defines directories
+- Reads in ACS data
+- Creates a previous state, statename variable
+- Reads in state shapefile
+
+```{r}
+#| output: false
+
+library(ipumsr)
+library(tidyverse)
+library(scales)
+library(gt)
+library(sf)
+
+
+# wkdir is the root of your project directory
+wkdir <- here::here()
+
+# set directories for where you store data and save plots relative to project root
+dataDir <- file.path(wkdir, "data") #read data file dir
+plotsDir <- file.path(wkdir, "plots") #save plot files dir
+
+options(scipen = 99, digits = 5)
+
+# create plots directory if it does not exist
+ifelse(
+  !dir.exists(file.path(wkdir, "plots")),
+  dir.create(file.path(wkdir, "plots")),
+  FALSE
+)
+
+
+if (!require("ipumsr")) {
+  stop(
+    "Reading IPUMS data into R requires the ipumsr package. It can be installed using the following command: install.packages('ipumsr')"
+  )
+}
+
+dataSet <- "usa_00001.xml" # name of YOUR 2023 xml file
+
+ddi <- read_ipums_ddi(file.path(dataDir, dataSet)) # ACS 2023
+data <- read_ipums_micro(ddi)
+
+# extract variable names the traditional way (useful reference)
+varname <- as.data.frame(colnames(data))
+
+# create webpage of variable names, labels and values, save it as dataSet.html in the data directory
+# useful for reference
+# ipums_view(ddi, launch = FALSE, out_file=file.path(wkdir, "data", paste0(dataSet,".html" )))
+
+# add a state name variable to data
+# first, create a dataframe with statefips codes (as val) and statenames (as lbl) from variable STATEIP
+STATES <- ipums_val_labels(ddi, STATEFIP)
+
+# then, join STATES to data (using: STATEFIP=val) and rename new variable lbl as STATENAME
+data <- data %>%
+  left_join(select(STATES, STATEFIP = val, STATENAME = lbl))
+
+
+# drop those who lived outside the US 1 year ago and those < 1 year old
+# assign current state of residence to previous state for those who didn't move
+# (i.e. MIGPLAC1=0)
+data <- data %>%
+  filter(AGE >= 1, MIGPLAC1 <= 56) %>%
+  mutate(
+    MIGPLAC1 = case_when(
+      MIGPLAC1 == 0 ~ STATEFIP,
+      TRUE ~ as.integer(MIGPLAC1)
+    )
+  )
+
+
+# make a new variable called PREV_STATENAME from MIGPLAC1 labels
+MIGPLAC1 <- ipums_val_labels(ddi, MIGPLAC1)
+
+# add MIGPLAC1 labels to our data extract as new variable PREV_STATENAME
+data <- data %>%
+  left_join(select(MIGPLAC1, MIGPLAC1 = val, PREV_STATENAME = lbl))
+
+
+## Read Shapefiles
+
+states_shp <- st_read(
+  file.path(wkdir, "Shapefiles", "states_moveAKHI2"),
+  "states_moveAKHI",
+  quiet = TRUE
+)
+```
+
+# Recap state netmigration prep and analysis
+
+## Create ACS state-to-state flow data
+
+The ACS are individual records.
+
+We construct flows between states by summing individual movers between pairs of states.
+
+```{r}
+#| output: false
+# create an indicator of interstate migration: mover=1, stayers/non-movers=0
+data <- data %>%
+  mutate(mover = case_when(STATENAME != PREV_STATENAME ~ 1, TRUE ~ 0))
+
+print("There should be 51x51=2601 flow observations")
+
+state_flows_acs <- data %>%
+  filter(mover == 1) %>%
+  group_by(PREV_STATENAME, STATENAME) %>%
+  summarize(flow = sum(PERWT))
+
+print(paste("Group_by produces", nrow(state_flows_acs), "observations only"))
+
+state_flows_acs <- data %>%
+  filter(mover == 1) %>%
+  group_by(PREV_STATENAME, STATENAME) %>%
+  summarize(flow = sum(PERWT)) %>%
+  ungroup() %>%
+  complete(PREV_STATENAME, STATENAME, fill = list(flow = 0))
+
+print(paste(
+  "Group_by produces",
+  nrow(state_flows_acs),
+  "observations by appending 'complete'"
+))
+```
+
+## Summarize the ACS state flow data
+
+- Total inmigration to and outmigration from a state
+
+- Netmigration = inmigration - outmigration
+
+```{r}
+in_out_acs <- state_flows_acs %>%
+  group_by(PREV_STATENAME) %>%
+  mutate(outflow_acs = sum(flow)) %>%
+  group_by(STATENAME) %>%
+  mutate(inflow_acs = sum(flow)) %>%
+  select(PREV_STATENAME, STATENAME, outflow_acs, inflow_acs) %>%
+  filter(PREV_STATENAME == STATENAME) %>%
+  mutate(netmig_acs = inflow_acs - outflow_acs) %>%
+  select(-PREV_STATENAME)
+```
+
+## Plot netmigration by state - ACS
+
+Rank states by their netmigration (i.e., from the highest gainers to the largest losers) and plot them in a bar chart.
+
+You can see California is a big net loser of migrants; Texas and Florida are big net gainers.
+
+```{r}
+
+p <- ggplot(
+  data = in_out_acs,
+  aes(y = netmig_acs, x = reorder(STATENAME, desc(netmig_acs)))
+) +
+  geom_bar(stat = "identity") +
+  labs(title = "Netmigration by State, ACS 2022-23") +
+  scale_y_continuous(
+    name = "Netmigration",
+    limits = c(-260000, 260000),
+    breaks = seq(-260000, 2600000, by = 80000)
+  ) +
+  xlab(" ") +
+  theme(
+    text = element_text(size = 14),
+    legend.title = element_blank(),
+    legend.key.size = unit(0.3, "in"),
+    legend.text = element_text(size = 9),
+    plot.title = element_text(size = 24, hjust = 0.5),
+    plot.subtitle = element_text(size = 18, hjust = 0.5),
+    axis.title.x = element_text(size = 20),
+    axis.title.y = element_text(size = 12),
+    axis.text.x = element_text(size = 8),
+    axis.text.y = element_text(size = 8)
+  ) +
+  coord_flip()
+
+p
+```
+
+## Map netmigration by state - ACS
+
+- Join netmigration data to state shapefile and then map
+
+- Colors dominated by big states. Netmigration will generally be larger (+ve or -ve) the larger the population of the state.
+
+- We will explore ways of accounting for this large state effect later.
+
+  The maps shows the geographic distribution of state net migration during '22 - '23. It seems that the states shaded toward red experiences net migration losses, meaning that out-migration exceeded immigration, in the meanwhile states toward the blue shade experience net gains. California shows to stand out with net migration losses as it exceeds over -260000. In comparison to the bar plot, the map makes it easier to identify the geographic pattern of migration gains and losses across the country, however larger states can appear more extreme partly because of the larger populations and migration flows.
+
+```{r}
+# join creates a new version of the shapefile to leave the original intact
+states_shp2 <- states_shp %>%
+  left_join(in_out_acs, by = c("STATE_NAME" = "STATENAME"))
+
+p1 <- ggplot() +
+  geom_sf(data = states_shp2, aes(fill = netmig_acs), size = 0.1) +
+  coord_sf(crs = "epsg:5070") +
+  geom_segment(
+    aes(x = -2250000, y = 1050000, xend = -1500000, yend = 900000),
+    size = 0.2
+  ) +
+  geom_segment(
+    aes(x = -1500000, y = 900000, xend = -600000, yend = 400000),
+    size = 0.2
+  ) +
+  scale_fill_distiller(
+    name = ' ',
+    palette = 'RdBu',
+    direction = 1,
+    limits = c(-260000, 260000),
+    breaks = seq(-260000, 260000, by = 80000)
+  ) +
+  labs(title = "Netmigration, ACS 2022-2023") +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    panel.background = element_blank(),
+    axis.line = element_blank(),
+    axis.text.x = element_blank(),
+    axis.text.y = element_blank(),
+    axis.ticks = element_blank(),
+    axis.title = element_blank(),
+    legend.key.size = unit(0.5, "in"),
+    legend.text = element_text(size = 12),
+    legend.title = element_text(size = 10),
+    plot.title = element_text(size = 20, hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    plot.margin = unit(c(1, 1, 1, 1), "points"),
+    strip.background = element_rect(fill = 'white'),
+    strip.text.x = element_text(size = 10)
+  )
+
+p1
+```
+
+# Introducing migration efficiency
+
+## Review of netmigration
+
+- Netmigration is inmigration minus outmigration for a spatial unit (country, state, county etc)
+
+- In notation:
+
+$$n_{ij} = t_{ji} - t_{ij}$$
+
+Where $n_{ij}$ is the netmigration in spatial unit $i$ from spatial unit $j$.
+
+$t_{ij}$ is the flow (outmigration) from $i$ to $j$
+
+$t_{ji}$ is the reverse flow (inmigration) from $j$ to $i$
+
+It follows that the netmigration for $j$ from $i$ is -$n_{ij}$
+
+## Migration efficiency
+
+- Migration efficiency is a measure of netmigration standardized for the **total flow** between spatial units
+
+  - More on total flows shortly
+
+- This standardization means **we control for the effect of population size** (larger populations generate larger total flows) in comparisons of the effect of migration on population redistribution across states, pairs of states, and groups.
+
+- This makes migration efficiency a preferable measure for comparisons than netmigration.
+
+- It is a standardized measure of the **efficiency** of migration at **redistributing** population.
+
+## Migration efficiency between two states 1
+
+- We can calculate efficiency for flows between a pair of states $i$ and $j$, $E_{ij}$:
+
+$$E_{ij}= 100\Bigg[ \frac{(t_{ji} - t_{ij})}{(t_{ij} + t_{ji})}\Bigg]$$
+
+- Here the numerator is the netmigration in $i$ from $j$ i.e., the number of migrants from $j$ to $i$ , $t_{ji}$ , minus the number from $i$ to $j$ , $t_{ij}$
+
+- The denominator is the **sum** of these two flows, which is the **total flow** between these two states
+
+## Migration efficiency between two states 2
+
+- The value of $E_{ij}$ ranges from -100 to 100 (because we multiply by 100)
+
+  - A value of -100 mean there is a flow from $i$ to $j$ but no reverse flow.
+
+  - A value of 100 means there is no flow from from $i$ to $j$ but there is a reverse flow.
+
+  - A value of 0 means the flow between $i$ and $j$ is equal to the reverse flow (i.e. migration results in no redistribution of population)
+
+- We can calculate $E_{ji}$, for the reverse flow. It is obviously -$E_{ij}$
+
+- We can compare $E_{ij}$ for all pairs of states to see which flow is most and least efficient (most/least redistributive)
+
+## Migration efficiency for a state 1
+
+- We can compute this measure for all flows in and out of a single state, $E_i$
+
+$$E_i= 100\Bigg[ \frac{(In_i - Out_i)}{(In_i + Out_i)}\Bigg]$$ where $$In_i = \sum\limits_{\substack{i \\ i\neq j}}t_{ij}, \:\:\:\: Out_i = \sum\limits_{\substack{j \\ i\neq j}}t_{ij}$$
+
+- $In_i$ and $Out_i$ are the total inmigration into and outmigration from state $i$
+- Thus the numerator is simply the netmigration in state $i$. The denominator is the total flow for state $i$
+
+## Migration efficiency for a state 2
+
+- As in the flow pair case, $E_i$ can range from -100 when there is outmigration from state $i$ but no inmigration, to 100 when there is no outmigration from $i$ but there is inmigration.
+
+- A value of 0 means that the state has zero netmigration.
+
+- We can say that migration has little effect on population change in states with efficiency scores close to 0
+
+- And we can say that it has a meaningful effect on population change in those states with larger -ve or +ve efficiency scores
+
+## National migration efficiency 1
+
+National migration efficiency, $E$, measures the efficiency of the national migration system:
+
+$$E = 100\Bigg[ \frac{\sum_i|In_i - Out_i|}{\sum_i(In_i + Out_i)}\Bigg]$$
+
+- where $|In_i - Out_i|$ is the **absolute** value of inmigration minus outmigration in state $i$ (i.e. absolute value of netmigration). These absolute values are summed for across all states.
+
+- and $(In_i + Out_i)$ is the sum of inmigration and outmigration in state $i$ or the **total flow** for $i$ . These total flows are summed across all states.
+
+## National migration efficiency 2
+
+This value ranges has a different range than the others because of the absolute value in the numerator.
+
+- It is 0 when migration produces no redistribution of the population **nationally** between states or whatever unit $i$ references).
+
+  - A value of 0 means that every flow has a counterflow of the same size (i.e. there is no netmigration gain or loss anywhere).
+
+- It is 100 when there is perfect efficiency in the redistribution of the population nationally by migration.
+
+  - It means every flow has zero counterflow
+
+  - In this case, the effect of migration between every pair of states is to increase the population of the state that gains population by the size of the total flow between them, conversely reducing the population of the other state by the same quantity.
+
+# State and national migration efficiency analysis
+
+## Compute state and national efficiencies for ACS
+
+- The first table shows national migration efficiency
+
+- The second table shows state migration efficiencies.\
+
+- Both of these are calculated by the code in this section.
+
+- The national efficiency score means there is a redistribution of 11.2 people for every 100 migrants in the country as a whole
+
+- For the states, positive efficiencies means the state has positive netmigration, negative efficiencies mean it is has negative netmigration
+
+- How to interpret the values of the state efficiencies?
+
+  - They are the number of migrants the state gains or loses per 100 total movers
+
+  - e.g. Arizona gains 12.8 migrants per 100 movers; California loses 23.4 migrants per 100 movers
+
+```{r}
+
+# state efficiencies ACS
+in_out_acs <- in_out_acs %>%
+  mutate(efficiency_acs = 100 * (netmig_acs / (inflow_acs + outflow_acs)))
+
+# national efficiency ACS
+national_eff_acs <- in_out_acs %>%
+  ungroup() %>%
+  summarize(
+    national_efficiency_acs = 100 *
+      (sum(abs(netmig_acs) / sum(inflow_acs + outflow_acs)))
+  )
+
+gt(national_eff_acs)
+
+in_out_acs %>%
+  ungroup() %>%
+  head(20) %>%
+  gt()
+```
+
+## Plot ranked state efficiencies - ACS
+
+- When we rank states by their efficiency loss or gain the order changes from the ranked netmigration plot above
+
+- NY has a higher negative efficiency than California; and Louisiana is not far behind California in its loss
+
+- Florida and Texas no longer lead the pack in terms of gains; smaller population states do (e.g. S Carolina)
+
+  This ranked bar plot compares the state migration efficiency between '22 and '23. Migration efficiency shows to measure the balance between immigration and out-migration relative to the total amount og migration occurring in each state. Negative values indicate that migration is contributing to population gain. new York and California have some of the strongest negative efficiency. The rankings differ from the net migration results because migration efficiency accounts for the total volume of migration rather than only the absolute difference between inflows and outflows. It seems as though Texas and FLorida has some of the largest net migration gains but aren't the highest-ranked states in migration efficiency.
+
+```{r}
+p1 <- ggplot(
+  in_out_acs,
+  aes(y = efficiency_acs, x = reorder(STATENAME, desc(efficiency_acs)))
+) +
+  geom_bar(stat = "identity") +
+  scale_y_continuous(name = " ", n.breaks = 20) +
+  labs(title = "Migration Efficiency by State, ACS 2022-23") +
+  xlab(" ") +
+  theme(
+    panel.background = element_rect(fill = 'white', color = 'white'),
+    panel.grid.major = element_line(
+      color = 'darkgray',
+      linetype = 'solid',
+      size = 0.2
+    ),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 12, hjust = 0.5),
+    axis.title.x = element_text(size = 10),
+    axis.title.y = element_text(size = 10),
+    axis.text.x = element_text(size = 7),
+    axis.text.y = element_text(size = 7)
+  ) +
+  coord_flip()
+
+p1
+```
+
+## Map state migration efficiency - ACS
+
+- Join data with state efficiency measures included to shape file and then map
+
+- When we map migration efficiency the color variation really stands out (unlike for netmigration)
+
+- In efficiency terms, the Carolinas are the biggest gainers and NY and CA are the biggest losers
+
+- But there are large efficiency gains in small population states in the west too
+
+  The map shows the geographic distributino of migration efficiency across states during '22 and '23. The states shown in red have negative migration efficiency, meanwhile states shown in purple have a positive efficiency and experience proportionally greater immigration. From the map, South & North Carolina stand out due to their high positive migration efficiency, while New York and California show stronger negative values. We can also notice high positive efficiency through other states (MT, ID, etc.).
+
+```{r}
+# join efficiency data to shapefile
+# join again creates a new version of the shapefile to leave the original intact
+states_shp2 <- states_shp %>%
+  left_join(in_out_acs, by = c("STATE_NAME" = "STATENAME"))
+
+p_eff <-
+  ggplot() +
+  geom_sf(data = states_shp2, aes(fill = efficiency_acs), size = 0.1) +
+  coord_sf(crs = "epsg:5070") +
+  scale_fill_gradient2(
+    name = ' ',
+    low = "red",
+    mid = "white",
+    high = "blue",
+    midpoint = 0,
+    breaks = waiver(),
+    n.breaks = 8
+  ) +
+  labs(title = "Migration Efficiency, ACS 2022-23") +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    panel.background = element_blank(),
+    axis.line = element_blank(),
+    axis.text.x = element_blank(),
+    axis.text.y = element_blank(),
+    axis.ticks = element_blank(),
+    axis.title = element_blank(),
+    legend.key.size = unit(0.4, "in"),
+    legend.text = element_text(size = 9),
+    legend.title = element_text(size = 10),
+    plot.title = element_text(size = 20, hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    plot.margin = unit(c(1, 1, 1, 1), "points"),
+    strip.background = element_rect(fill = 'white'),
+    strip.text.x = element_text(size = 10)
+  )
+
+p_eff
+```
+
+# State netmigration and migration efficiency analysis by race
+
+## Prep data
+
+Need to create flows by race from the ACS
+
+Restrict to White, Black, Asian, Latino.
+
+Set missing flows to zero.
+
+```{r}
+
+state_flows_race_acs <- data %>%
+  filter(mover == 1) %>%
+  mutate(
+    group = case_when(
+      HISPAN == 0 & RACE == 1 ~ "White",
+      HISPAN == 0 & RACE == 2 ~ "Black",
+      HISPAN == 0 & RACE == 3 ~ "American Indian",
+      HISPAN == 0 & (RACE >= 4 & RACE <= 6) ~ "Asian",
+      HISPAN == 0 & RACE == 7 ~ "Other",
+      HISPAN == 0 & RACE >= 8 ~ "Mixed",
+      HISPAN > 0 ~ "Latino"
+    )
+  ) %>%
+  filter(
+    group == "White" | group == "Black" | group == "Asian" | group == "Latino"
+  ) %>%
+  group_by(PREV_STATENAME, STATENAME, group) %>%
+  summarize(flow = sum(PERWT)) %>%
+  ungroup() %>%
+  complete(PREV_STATENAME, STATENAME, group, fill = list(flow = 0))
+```
+
+## Summarize the ACS state flow by race data
+
+- Total inmigration and outmigration from a state
+
+- Netmigration = inmigration - outmigration
+
+```{r}
+
+in_out_race_acs <- state_flows_race_acs %>%
+  group_by(PREV_STATENAME, group) %>%
+  mutate(outflow_acs = sum(flow)) %>%
+  group_by(STATENAME, group) %>%
+  mutate(inflow_acs = sum(flow)) %>%
+  select(PREV_STATENAME, STATENAME, group, outflow_acs, inflow_acs) %>%
+  filter(PREV_STATENAME == STATENAME) %>%
+  mutate(netmig_acs = inflow_acs - outflow_acs) %>%
+  select(-PREV_STATENAME)
+```
+
+## Rank states from high to low netmigration by race
+
+- Here we create a user defined **function** to generate ranked bar plots to reduce repetition of code when making a series of such plots
+- Our function has 4 **arguments**:
+  - `data` - the dataframe source
+  - `categ` - the name of the group we want to plot
+  - `plotvar` - the variable we are ranking in our plot
+  - `title`- the title of our plot
+  - the `categ` arg also gets passed to the subtitle
+
+```{r}
+rank_plot <- function(data, categ, plotvar, title) {
+  ggplot(
+    data %>% filter(group == categ),
+    aes(y = {{ plotvar }}, x = reorder(STATENAME, desc({{ plotvar }})))
+  ) +
+    geom_bar(stat = "identity") +
+    scale_y_continuous(name = " ", n.breaks = 12) +
+    labs(title = title, subtitle = categ) +
+    xlab(" ") +
+    theme(
+      panel.background = element_rect(fill = 'white', color = 'white'),
+      panel.grid.major = element_line(
+        color = 'darkgray',
+        linetype = 'solid',
+        linewidth = 0.2
+      ),
+      plot.title = element_text(size = 16, hjust = 0.5),
+      plot.subtitle = element_text(size = 12, hjust = 0.5),
+      axis.title.x = element_text(size = 10),
+      axis.title.y = element_text(size = 10),
+      axis.text.x = element_text(size = 7),
+      axis.text.y = element_text(size = 7)
+    ) +
+    coord_flip()
+}
+```
+
+## White netmigration by state
+
+- Use bar plot function to generate a bar plot of ranked netmigration for White people
+  - `data` = in_out_race_acs
+  - `categ` = "White"
+  - `plotvar` = netmig_acs
+  - `title`= "ACS Netmigration 2022-23"
+- The plot looks similar, but not identical, to the ranking of states in the netmigration of all movers
+
+```{r}
+rank_plot(in_out_race_acs, "White", netmig_acs, "ACS Netmigration 2022-23")
+```
+
+## Black netmigration by state
+
+- Same ranked plot but for Black people
+  - The only change in the arguments is `categ` = "Black"
+- New York (not California) has the most negative migration efficiency by far
+- Texas, Georgia and N Carolina have the most positive migration efficiency scores
+
+```{r}
+rank_plot(in_out_race_acs, "Black", netmig_acs, "ACS Netmigration 2022-23")
+```
+
+## Asian netmigration by state
+
+- New York is the largest loser in efficiency terms; California also loses but it does not stand out.
+- Texas is the biggest gainer in efficiency terms
+- It is followed by a pack of three states with similar positive efficiency values: Washington, Georgia, N Carolina
+
+```{r}
+rank_plot(in_out_race_acs, "Asian", netmig_acs, "ACS Netmigration 2022-23")
+```
+
+## Latino netmigration by state
+
+- California and New York are the biggest losers in efficiency terms
+- Texas leads the pack by far in gainers; followed by Arizona, N Carolina, Florida and Nevada
+
+```{r}
+rank_plot(in_out_race_acs, "Latino", netmig_acs, "ACS Netmigration 2022-23")
+```
+
+## Calculate national and state migration efficiencies by race
+
+- Calculate national efficiency (4 values by race) and state efficiencies (4 values for each state)
+
+```{r}
+in_out_race_acs <- in_out_race_acs %>%
+  mutate(efficiency_acs = 100 * (netmig_acs / (inflow_acs + outflow_acs)))
+
+# national efficiency
+national_eff_race_acs <- in_out_race_acs %>%
+  group_by(group) %>%
+  summarize(
+    national_efficiency_acs = 100 *
+      (sum(abs(netmig_acs) / sum(inflow_acs + outflow_acs)))
+  )
+
+tab1 <- gt(national_eff_race_acs)
+
+tab2 <- in_out_race_acs %>%
+  ungroup() %>%
+  head(20) %>%
+  gt()
+```
+
+## National efficiencies
+
+- The national efficiency values suggests that migration
+
+  - is most redistributive of the Black population
+  - is least redistributive of the White population
+
+```{r}
+tab1
+```
+
+## State efficiencies
+
+- The state values show wide variation in effects by race
+
+  - e.g., California has marked negative efficiencies for those who are White, Black, Latino, but not for those who are Asian
+
+```{r}
+tab2
+```
+
+## White state migration efficiencies
+
+- Use bar plot function again but this time to generate a bar plot of ranked state efficiencies for White people
+- California, Illinois and NY lose the most White residents in migration efficiency terms
+- S Carolina, Idaho, and N Carolina gain the most; Texas is far down the rankings of gainers
+
+```{r}
+
+rank_plot(
+  in_out_race_acs,
+  "White",
+  efficiency_acs,
+  "ACS Migration Efficiency 2022-23"
+)
+```
+
+## Black state migration efficiencies
+
+- Same ranked plot for Black people
+- New Hampshire, Wyoming and South Dakota have the most negative migration efficiency scores
+  - note: these are small states with very small Black populations
+- North Dakota, Texas and Kansas have the most positive efficiency scores
+
+```{r}
+rank_plot(
+  in_out_race_acs,
+  "Black",
+  efficiency_acs,
+  "ACS Migration Efficiency 2022-23"
+)
+```
+
+## Asian state migration efficiencies
+
+- States with small Asian populations dominate the most extreme negative and positive efficiency scores
+- Among states with large Asian populations, Texas and Washington have the most positive scores
+- California, the state with the largest Asian population, has a very small negative efficiency scores
+
+```{r}
+rank_plot(
+  in_out_race_acs,
+  "Asian",
+  efficiency_acs,
+  "ACS Migration Efficiency 2022-23"
+)
+```
+
+## Latino state migration efficiencies
+
+- South Dakota has the most negative score but it has a small Latino population; California and Texas are in the top four most negative scores
+- New destination states dominate the largest positive scores: Indiana, Nevada, Arizona, Tennessee etc
+
+```{r}
+rank_plot(
+  in_out_race_acs,
+  "Latino",
+  efficiency_acs,
+  "ACS Migration Efficiency 2022-23"
+)
+```
+
+## Map netmigration by Race
+
+- First step: join the migration by state by race data to the shape file
+  - Note the right join to ensure that we generate a geometry for each level of education in the dataframe `in_out_educ_acs`
+
+```{r}
+# join again creates a new version of the shapefile to leave the original intact
+states_shp2 <- states_shp %>%
+  right_join(in_out_race_acs, by = c("STATE_NAME" = "STATENAME"))
+```
+
+## Create a function to map states by race
+
+- Now we create a function for mapping
+- The function has four arguments:
+  - `data` (the data for the map)
+  - `plotvar` (the variable to be mapped)
+  - `group` (the variable to be faceted, to generate the panels)
+  - `title` (the title of the plot)
+
+```{r}
+map_mig <- function(data, plotvar, grp, title) {
+  ggplot() +
+    geom_sf(data = data, aes(fill = {{ plotvar }}), size = 0.1) +
+    coord_sf(crs = "epsg:5070") +
+    scale_fill_gradient2(
+      name = ' ',
+      low = "red",
+      mid = "white",
+      high = "blue",
+      midpoint = 0,
+      breaks = waiver(),
+      n.breaks = 8
+    ) +
+    labs(title = title) +
+    theme(
+      panel.grid.major = element_blank(),
+      panel.grid.minor = element_blank(),
+      panel.background = element_blank(),
+      axis.line = element_blank(),
+      axis.text.x = element_blank(),
+      axis.text.y = element_blank(),
+      axis.ticks = element_blank(),
+      axis.title = element_blank(),
+      legend.key.size = unit(0.4, "in"),
+      legend.text = element_text(size = 9),
+      legend.title = element_text(size = 10),
+      plot.title = element_text(size = 20, hjust = 0.5),
+      plot.subtitle = element_text(hjust = 0.5),
+      plot.margin = unit(c(1, 1, 1, 1), "points"),
+      strip.background = element_rect(fill = 'white'),
+      strip.text.x = element_text(size = 10)
+    ) +
+    facet_wrap(vars({{ grp }}))
+}
+```
+
+## Use the function to plot netmigration by race
+
+- Function arguments:
+  - `data` = states_shp2
+  - `plotvar` = netmig_acs
+  - `grp` = group
+  - `title` = "Netmigration by Race, ACS 2022-23"
+
+```{r}
+net_map <-
+  map_mig(
+    states_shp2,
+    netmig_acs,
+    group,
+    "Netmigration by Race, ACS 2022-23"
+  )
+
+net_map
+```
+
+## Use our function to map state migration efficiency by race
+
+- We now take advantage of our function and use it to map migration efficiency
+- All we have to change is the second argument (plotvar in the function) from netmig_acs to efficiency_acs
+
+These maps emphasize state differences in loss and gain by race group - California generally has marked negative scores, but not for Asians - Texas generally has marked positive scores, but not for Whites - The color variation in the White map is less noticeable than for other groups - This aligns with the result from the national efficiency scores, suggesting that migration is less redistributive of the White population than it is for other groups
+
+```{r}
+eff_map <-
+  map_mig(
+    states_shp2,
+    efficiency_acs,
+    group,
+    "Migration Efficiency by Race, ACS 2022-23"
+  )
+
+eff_map
+```
+
+# State netmigration and migration efficiency analysis by education
+
+## Prep education flow data
+
+```{r}
+state_flows_educ_acs <- data %>%
+  filter(mover == 1) %>%
+  mutate(
+    Education = case_when(
+      EDUCD <= 64 ~ "HS or Less",
+      EDUCD >= 65 & EDUCD <= 100 ~ "Some College",
+      EDUCD >= 101 & EDUCD <= 113 ~ "BA degree",
+      EDUCD >= 114 ~ "Advanced Degree"
+    )
+  ) %>%
+  group_by(PREV_STATENAME, STATENAME, Education) %>%
+  summarize(flow = sum(PERWT)) %>%
+  ungroup() %>%
+  complete(
+    PREV_STATENAME,
+    STATENAME,
+    Education,
+    fill = list(flow = 0)
+  )
+```
+
+## Summarize state migration flows by education
+
+```{r}
+in_out_educ_acs <- state_flows_educ_acs %>%
+  group_by(PREV_STATENAME, Education) %>%
+  mutate(outflow_acs = sum(flow)) %>%
+  group_by(STATENAME, Education) %>%
+  mutate(inflow_acs = sum(flow)) %>%
+  select(
+    PREV_STATENAME,
+    STATENAME,
+    Education,
+    outflow_acs,
+    inflow_acs
+  ) %>%
+  filter(PREV_STATENAME == STATENAME) %>%
+  mutate(netmig_acs = inflow_acs - outflow_acs) %>%
+  select(-PREV_STATENAME)
+
+in_out_educ_acs <- in_out_educ_acs %>%
+  mutate(
+    mig_eff_acs = 100 * (
+      (inflow_acs - outflow_acs) /
+      (inflow_acs + outflow_acs)
+    )
+  )
+```
+
+## Ranked state netmigration by education
+
+These ranked bar plots compare state net migration across four education groups: High school or less, Some College, BA Degree, and Advanced Degree. The ratings change depending on education level, in which shows that the states don't gain or lose migrants uniformly across the education groups.
+
+Interestingly enough, California and New York appear among the larger net migration losers across several categories, while states such as Texas, Florida, North Carolina, and South Carolina show positive net migration in multiple groups. The size of the gains and losses also differs by education, with some states standing out more strongly for particular education groups than others.
+
+Overall, the plots suggest that interstate migration contributes to a redistribution of people with different education levels across states rather than producing the same migration pattern for every group.
+
+```{r}
+rank_plot_educ <- function(data, categ, plotvar, title) {
+  ggplot(
+    data %>% filter(Education == categ),
+    aes(
+      y = {{ plotvar }},
+      x = reorder(STATENAME, desc({{ plotvar }}))
+    )
+  ) +
+    geom_bar(stat = "identity") +
+    scale_y_continuous(name = " ", n.breaks = 12) +
+    labs(
+      title = title,
+      subtitle = categ
+    ) +
+    xlab(" ") +
+    theme(
+      panel.background = element_rect(fill = "white", color = "white"),
+      panel.grid.major = element_line(
+        color = "darkgray",
+        linetype = "solid",
+        linewidth = 0.2
+      ),
+      plot.title = element_text(size = 16, hjust = 0.5),
+      plot.subtitle = element_text(size = 12, hjust = 0.5),
+      axis.title.x = element_text(size = 10),
+      axis.title.y = element_text(size = 10),
+      axis.text.x = element_text(size = 7),
+      axis.text.y = element_text(size = 7)
+    ) +
+    coord_flip()
+}
+```
+
+```{r}
+rank_plot_educ(
+  in_out_educ_acs,
+  "HS or Less",
+  netmig_acs,
+  "Netmigration by Education, ACS 2022-23"
+)
+
+rank_plot_educ(
+  in_out_educ_acs,
+  "Some College",
+  netmig_acs,
+  "Netmigration by Education, ACS 2022-23"
+)
+
+rank_plot_educ(
+  in_out_educ_acs,
+  "BA degree",
+  netmig_acs,
+  "Netmigration by Education, ACS 2022-23"
+)
+
+rank_plot_educ(
+  in_out_educ_acs,
+  "Advanced Degree",
+  netmig_acs,
+  "Netmigration by Education, ACS 2022-23"
+)
+```
+
+## Ranked state migration efficiency by education
+
+Migration efficiency measures the balance between migration inflows and outflows relative to the total amount of migration occurring in each state. Unlike netmigration, this standardized migration gains and losses by total migration flow, in which makes it easier to compare state of diff. sizes and across education groups.
+
+States that experience efficient mgiration gains from one education catergory don't experience the same patter for another. In example, North Dakota has a high positive migration efficiency for the Some College group but has one of the largest nefatice efficiencies for those with a BA degree. The advanced degree category also produces a diferent ranking, with Maine, AK, and NC showing some of the stronger postive efficiencies.
+
+The efficiencies demonstrate why migratino eddiciency is useful alongside netmigration because it measures migration gains and losses relative to the total migration odducrring within each education cateroy rather than only comparing the absolute number of migrants.
+
+```{r}
+rank_plot_educ(
+  in_out_educ_acs,
+  "HS or Less",
+  mig_eff_acs,
+  "Migration Efficiency by Education, ACS 2022-23"
+)
+
+rank_plot_educ(
+  in_out_educ_acs,
+  "Some College",
+  mig_eff_acs,
+  "Migration Efficiency by Education, ACS 2022-23"
+)
+
+rank_plot_educ(
+  in_out_educ_acs,
+  "BA degree",
+  mig_eff_acs,
+  "Migration Efficiency by Education, ACS 2022-23"
+)
+
+rank_plot_educ(
+  in_out_educ_acs,
+  "Advanced Degree",
+  mig_eff_acs,
+  "Migration Efficiency by Education, ACS 2022-23"
+)
+```
+
+## Maps of state netmigration by education
+
+The following maps show the geographic distribution of netmigration for each education category. Positive values indicate that a state received more migrants in that education group than it lost, while negative values indicate that more migrants left the state than entered. Mapping the four education groups separately makes it possible to see whether migration gains and losses are geographically consistent across education levels.
+
+The spatial pattern gets noticeable for people with BA and Advanced Degrees, where states such as Texas, Florida, and North Carolina show relatively large gains. The maps also demonstrate that migration gains and losses are not distributed evenly by education level, suggesting that different states attract and lose migrants with different educational characteristics. Because netmigration is measured as an absolute difference between inflow and outflow, larger states may still appear more extreme partly because they have larger populations and migration volumes.
+
+```{r}
+map_netmig_educ <- function(educ_group) {
+
+  map_data <- states_shp %>%
+    left_join(
+      in_out_educ_acs %>%
+        filter(Education == educ_group),
+      by = c("STATE_NAME" = "STATENAME")
+    )
+
+  ggplot(map_data) +
+    geom_sf(
+      aes(fill = netmig_acs),
+      color = "gray70",
+      linewidth = 0.2
+    ) +
+    scale_fill_gradient2(
+      low = "red",
+      mid = "white",
+      high = "blue",
+      midpoint = 0,
+      name = "Netmigration"
+    ) +
+    labs(
+      title = "Netmigration by Education, ACS 2022-23",
+      subtitle = educ_group
+    ) +
+    theme_void()
+}
+```
+
+```{r}
+map_netmig_educ("HS or Less")
+
+map_netmig_educ("Some College")
+
+map_netmig_educ("BA degree")
+
+map_netmig_educ("Advanced Degree")
+```
+
+## Maps of state migration efficiency by education
+
+The following maps show migration efficiency for each education category. Migration efficiency standardizes netmigration by the total amount of migration occurring within each state and education group. Positive values indicate that migration is contributing to a population gain for that education group, while negative values indicate a population loss.
+
+With these maps in mind, states with the largest populations don't always have the strongest migration efficiency. For example, several smaller states show relatively high positive or negative efficiency even though their total migration numbers are much smaller. The spatial patterns also change across education levels, particularly for people with BA and Advanced Degrees. This suggests that states differ not only in how many educated migrants they gain or lose, but also in how efficiently migration contributes to population gains within each education group. Overall, comparing netmigration and migration efficiency provides a clearer picture of migration because efficiency accounts for differences in the total volume of migration between states.
+
+```{r}
+map_eff_educ <- function(educ_group) {
+
+  map_data <- states_shp %>%
+    left_join(
+      in_out_educ_acs %>%
+        filter(Education == educ_group),
+      by = c("STATE_NAME" = "STATENAME")
+    )
+
+  ggplot(map_data) +
+    geom_sf(
+      aes(fill = mig_eff_acs),
+      color = "gray70",
+      linewidth = 0.2
+    ) +
+    scale_fill_gradient2(
+      low = "red",
+      mid = "white",
+      high = "blue",
+      midpoint = 0,
+      name = "Migration Efficiency"
+    ) +
+    labs(
+      title = "Migration Efficiency by Education, ACS 2022-23",
+      subtitle = educ_group
+    ) +
+    theme_void()
+}
+```
+
+```{r}
+map_eff_educ("HS or Less")
+
+map_eff_educ("Some College")
+
+map_eff_educ("BA degree")
+
+map_eff_educ("Advanced Degree")
+```

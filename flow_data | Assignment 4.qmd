@@ -1,0 +1,642 @@
+---
+title: "Flow data" 
+subtitle: "Source: ACS 2023, IRS 2022-23"
+author: "Daniel Ramirez Villasenor"
+date: today
+date-format: "08 21, 2026"
+execute:
+  error: true
+format:   
+  html:
+    embed-resources: true 
+    toc: true      
+    code-fold: true 
+    code-overflow: wrap
+    number-sections: true
+---
+
+# Overview and setup
+
+This script will:
+
+-   Create 2022-23 state-to-state flow data from our 2023 ACS sample and do some simple exploration of these flows
+
+-   Use downloaded 2021-22 state-to-state flow data from IRS, explore this data.
+
+-   Use downloaded 2021-22 county-to-county flow data from IRS, explore this data
+
+-   Use a downloaded county shapefile to map county migration data
+
+## STOP: DO YOU HAVE ALL DATA AND SHAPEFILES REQUIRED?
+
+Before you go further you need to download:
+
+-   2022-23 IRS county migration data
+-   a US county shapefile
+-   the code will not fully render if these files are not found in your project
+
+**IRS county migration data download instructions**
+
+Go to the [IRS Migration Data Site](https://www.irs.gov/statistics/soi-tax-stats-migration-data-2022-2023) and download into your data directory (the same folder where your ACS 2023 is stored):
+
+-   the 2022-23 county outflow and inflow files, `countyoutflow2223.csv` and `countyinflow2223.csv`
+
+-   The Migration Data Users Guide and Record Layouts linked on the download page to get more information about these files
+
+**County shapefile download instructions**
+
+You also need the county shapefiles directory in your Shapefiles folder, the same folder where your state shapefiles directory is stored
+
+-   The county shape file is available in this [folder](https://depts.washington.edu/geog456/Shapefiles/).  Download the `counties_moveAKHI.zip` to the Shapefiles directory in your project and unzip there.  
+
+## Set libraries and directories
+
+```{r}
+#| output: false
+#| message: false
+library(ipumsr)
+library(tidyverse)
+library(scales)
+library(gt)
+library(sf)
+
+
+# wkdir is the root of your project directory
+wkdir <- here::here()
+
+# set directories for where you store data and save plots relative to project root
+dataDir <- file.path(wkdir, "data") #read data file dir
+plotsDir <- file.path(wkdir, "plots") #save plot files dir
+
+options(scipen = 99, digits = 5)
+
+# create plots directory if it does not exist
+
+if (!dir.exists(file.path(wkdir, "plots"))) {
+  dir.create(file.path(wkdir, "plots"))
+}
+```
+
+## Read the ACS 2023 data
+
+Use the same extract download as for the first assignment: change the name of the xml file to your filename.
+
+This analysis uses 2023 ACS data from IPUMS USA, University of Minnesota, [www.ipums.org](www.ipums.org).
+
+```{r}
+#! warning: false
+#! message: false
+
+if (!require("ipumsr")) {
+  stop(
+    "Reading IPUMS data into R requires the ipumsr package. It can be installed using the following command: install.packages('ipumsr')"
+  )
+}
+
+dataSet <- "usa_00001.xml" # name of YOUR 2023 xml file
+
+ddi <- read_ipums_ddi(file.path(dataDir, dataSet)) # ACS 2023
+data <- read_ipums_micro(ddi)
+
+# extract variable names the traditional way (useful reference)
+varname <- as.data.frame(colnames(data))
+
+# create webpage of variable names, labels and values, save it as dataSet.html in the data directory
+# useful for reference
+# ipums_view(ddi, launch = FALSE, out_file=file.path(wkdir, "data", paste0(dataSet,".html" )))
+
+# add a state name variable to data
+# first, create a dataframe with statefips codes (as val) and statenames (as lbl) from variable STATEIP
+STATES <- ipums_val_labels(ddi, STATEFIP)
+
+# then, join STATES to data (using: STATEFIP=val) and rename new variable lbl as STATENAME
+data <- data %>%
+  left_join(select(STATES, STATEFIP = val, STATENAME = lbl))
+```
+
+## Create previous state of residence variables
+
+-   MIGPLAC1 is state of residence 1 year ago. It has a code of 0 for those whose current state is the same as the state 1 year ago.
+
+-   Assign STATEFIP to MIGPLAC1 for those whose state of residence in the sample year is the same as 1 year prior (i.e. those who didn't move across state lines)
+
+    -   If we don't do this all those who didn't migrate will retain a MIGPLAC1 code of 0 and will not be counted as part of the population of the state lived in the prior year.
+
+    -   For this assignment we drop from the data those who lived outside US 1 year ago and those \< 1 year old
+
+    -   This creates a sample of only those who lived in the US one year ago
+
+    -   Create a new variable called PREV_STATENAME from the labels for MIGPLAC1; these are the names of the states people lived in 1 year prior
+
+```{r}
+
+# drop those who lived outside the US 1 year ago and those < 1 year old
+# assign current state of residence to previous state for those who didn't move
+# (i.e. MIGPLAC1=0)
+
+# drop those who lived outside the US 1 year ago and those < 1 year old
+# assign current state of residence to previous state for those who didn't move
+# (i.e. MIGPLAC1=0)
+data <- data %>%
+  filter(AGE >= 1, MIGPLAC1 <= 56) %>%
+  mutate(
+    MIGPLAC1 = case_when(
+      MIGPLAC1 == 0 ~ STATEFIP,
+      TRUE ~ as.integer(MIGPLAC1)
+    )
+  )
+
+
+# make a new variable called PREV_STATENAME from MIGPLAC1 labels
+MIGPLAC1 <- ipums_val_labels(ddi, MIGPLAC1)
+
+# add MIGPLAC1 labels to our data extract as new variable PREV_STATENAME
+data <- data %>%
+  left_join(select(MIGPLAC1, MIGPLAC1 = val, PREV_STATENAME = lbl))
+```
+
+## Read Shapefiles
+
+Also, create a dataframe that has all county and state names and all county and state FIPS codes.
+
+We will eventually join county total inmigration and outmigration data from IRS to this full set of counties.  This join will identify counties without any IRS migration inflow or outflows, perhaps because they are too small flow data are suppressed to maintain privacy. This procedure allows us to identify these counties and set their inflow and/or outflow totals to 0.
+
+```{r}
+
+states_shp <- st_read(
+  file.path(wkdir, "Shapefiles", "states_moveAKHI2"),
+  "states_moveAKHI",
+  quiet = TRUE
+)
+
+counties_shp <- st_read(
+  file.path(wkdir, "Shapefiles", "counties_moveAKHI"),
+  "counties_moveAKHI",
+  quiet = TRUE
+)
+
+# get state names from state shape file
+statenames <- st_read(
+  file.path(wkdir, "Shapefiles", "states_moveAKHI2"),
+  "states_moveAKHI",
+  quiet = TRUE
+) %>%
+  st_drop_geometry() %>%
+  select(STATE_NAME, STATE_FIPS)
+
+# create a dataframe of all state and county names
+# we need the state names from states_shp because counties_shp only records
+# state FIPS codes
+statecountynames <- counties_shp %>%
+  select(STATEFP, COUNTYFP, COUNTY_NAME = NAME) %>%
+  left_join(statenames, by = c("STATEFP" = "STATE_FIPS")) %>%
+  st_drop_geometry() %>%
+  select(STATEFP, COUNTYFP, STATE_NAME, COUNTY_NAME)
+```
+
+# ACS state-to-state flow data
+
+## Create ACS state-to-state flow data
+
+The ACS is individual records.
+
+We construct state-to-state flows by summing individual movers between pairs of states
+-   After summing there will likely be state pairs with no recorded flows between them
+    -   this could be because nobody moved between them
+    -   more likely because the ACS sample is too small to pick up flows between very small states (e.g. Wyoming to Rhode Island)
+-   We assign zero to missing flow pairs using a `complete` statement
+
+```{r}
+# create an indicator of interstate migration: mover=1,0
+data <- data %>%
+  mutate(mover = case_when(STATENAME != PREV_STATENAME ~ 1, TRUE ~ 0))
+
+print("There should be 51x51=2601 flow observations")
+
+state_flows_acs <- data %>%
+  filter(mover == 1) %>%
+  group_by(PREV_STATENAME, STATENAME) %>%
+  summarize(flow = sum(PERWT))
+
+print(paste("Group_by produces", nrow(state_flows_acs), "observations only"))
+
+state_flows_acs <- data %>%
+  filter(mover == 1) %>%
+  group_by(PREV_STATENAME, STATENAME) %>%
+  summarize(flow = sum(PERWT)) %>%
+  ungroup() %>%
+  complete(PREV_STATENAME, STATENAME, fill = list(flow = 0))
+
+print(paste(
+  "Group_by produces",
+  nrow(state_flows_acs),
+  "observations by appending 'complete'"
+))
+
+state_flows_acs %>%
+  ungroup() %>%
+  head(25) %>%
+  gt()
+```
+
+## Summarize the ACS state flow data
+
+-   Total inmigration and outmigration from a state
+
+-   Netmigration = inmigration - outmigration
+
+```{r}
+
+in_out_acs <- state_flows_acs %>%
+  group_by(PREV_STATENAME) %>%
+  mutate(outflow_acs = sum(flow)) %>%
+  group_by(STATENAME) %>%
+  mutate(inflow_acs = sum(flow)) %>%
+  select(PREV_STATENAME, STATENAME, outflow_acs, inflow_acs) %>%
+  filter(PREV_STATENAME == STATENAME) %>%
+  mutate(netmig_acs = inflow_acs - outflow_acs) %>%
+  select(-PREV_STATENAME)
+
+in_out_acs %>%
+  ungroup() %>%
+  head(25) %>%
+  gt()
+```
+
+## Plot netmigration by state - ACS
+
+Rank states from high to low netmigration (i.e., gainers and losers) in a bar chart
+
+```{r}
+
+ggplot(
+  data = in_out_acs,
+  aes(y = netmig_acs, x = reorder(STATENAME, desc(netmig_acs)))
+) +
+  geom_bar(stat = "identity") +
+  labs(title = "Netmigration by State, ACS 2022-23") +
+  scale_y_continuous(
+    name = "Netmigration",
+    limits = c(-260000, 260000),
+    breaks = seq(-260000, 260000, by = 40000)
+  ) +
+  xlab(" ") +
+  theme(
+    text = element_text(size = 14),
+    legend.title = element_blank(),
+    legend.key.size = unit(0.3, "in"),
+    legend.text = element_text(size = 9),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 12, hjust = 0.5),
+    axis.title.x = element_text(size = 12),
+    axis.title.y = element_text(size = 12),
+    axis.text.x = element_text(size = 8),
+    axis.text.y = element_text(size = 7)
+  ) +
+  coord_flip()
+```
+
+## Map netmigration by state - ACS
+
+Colors dominated by big states. Netmigration will generally be larger (+ve or -ve) the larger the population of the state. We will explore ways of accounting for this later.
+
+```{r}
+# join creates a new version of the shapefile to leave the original intact
+states_shp2 <- states_shp %>%
+  left_join(in_out_acs, by = c("STATE_NAME" = "STATENAME"))
+
+ggplot() +
+  geom_sf(data = states_shp2, aes(fill = netmig_acs), size = 0.1) +
+  coord_sf(crs = "epsg:5070") +
+  geom_segment(
+    aes(x = -2250000, y = 1050000, xend = -1500000, yend = 900000),
+    size = 0.2
+  ) +
+  geom_segment(
+    aes(x = -1500000, y = 900000, xend = -600000, yend = 400000),
+    size = 0.2
+  ) +
+  scale_fill_distiller(
+    name = ' ',
+    palette = 'RdBu',
+    direction = 1,
+    limits = c(-260000, 240000),
+    breaks = seq(-260000, 240000, by = 80000)
+  ) +
+  labs(title = "Netmigration, ACS 2022-23") +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    panel.background = element_blank(),
+    axis.line = element_blank(),
+    axis.text.x = element_blank(),
+    axis.text.y = element_blank(),
+    axis.ticks = element_blank(),
+    axis.title = element_blank(),
+    legend.key.size = unit(0.4, "in"),
+    legend.text = element_text(size = 12),
+    legend.title = element_text(size = 10),
+    plot.title = element_text(size = 20, hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    plot.margin = unit(c(1, 1, 1, 1), "points"),
+    strip.background = element_rect(fill = 'white'),
+    strip.text.x = element_text(size = 10)
+  )
+```
+
+
+# IRS county-to-county flows
+
+## County migration data from IRS, 2022-23
+
+-   Download 2022-23 county migration data from [IRS](https://www.irs.gov/statistics/soi-tax-stats-migration-data)
+
+-   These county data have data suppression issues for flows \<10
+
+-   The simplest way to proceed is to use the 
+
+    -   total county outflow from the outflow file
+
+    -   total county inflow from the inflow file
+
+-   We can use the outflow file to identify **specific** county destinations of each county's outmigrants, the inflow file to identify **specific** county origins of each county's inmigrants
+
+```{r}
+dataIRS_co <- read_csv(file.path(dataDir, "countyoutflow2223.csv"))
+
+dataIRS_ci <- read_csv(file.path(dataDir, "countyinflow2223.csv"))
+
+gt(head(dataIRS_co))
+
+gt(head(dataIRS_ci))
+```
+
+## Prepare the IRS county flow data
+
+- Create county outmigration and inmigration dataframes
+- Then join these to the full set of state and county names dataframe created earlier
+- We do this because some counties do not appear in the IRS data because they have no recorded flows or the flows are too small to be released
+  - For these counties we set in and outmigration totals to 0
+- Then compute county netmigration
+
+```{r}
+# create a dataframe with total county outmigration
+out_irs_c <- dataIRS_co %>%
+  filter(
+    y2_statefips == 97 & str_detect(y2_countyname, "Total Migration-US")
+  ) %>%
+  select(
+    STATEFP = y1_statefips,
+    COUNTYFP = y1_countyfips,
+    outflow_irsc = n2
+  )
+
+# create a dataframe with total county inmigration
+in_irs_c <- dataIRS_ci %>%
+  filter(
+    y1_statefips == 97 & str_detect(y1_countyname, "Total Migration-US")
+  ) %>%
+  select(
+    STATEFP = y2_statefips,
+    COUNTYFP = y2_countyfips,
+    inflow_irsc = n2
+  )
+
+# The next step joins the in and out county files to the full set of states
+# and counties we created above in statecountynames.  this ensures we have a
+# complete set of states and counties in our data (i.e. including counties
+# that have no recorded migration in the IRS data.
+#
+# we then set counties with missing inflows or outflows to 0.
+# we then calculate netmigration
+in_out_irs_c <- statecountynames %>%
+  left_join(out_irs_c) %>%
+  left_join(in_irs_c) %>%
+  replace(is.na(.), 0) %>%
+  mutate(netmig_irsc = inflow_irsc - outflow_irsc)
+```
+
+## Find 20 largest netmigration gains and losses by county
+
+Code finds counties in the top 20 for losses and for gains and then plots these in a ranked bar chart
+
+```{r}
+
+netmig_c <- in_out_irs_c %>%
+  arrange(desc(netmig_irsc)) %>%
+  filter(row_number() > max(row_number()) - 20 | row_number() <= 20) %>%
+  mutate(county_state_name = paste0(COUNTY_NAME, ", ", STATE_NAME))
+
+
+ggplot(
+  data = netmig_c,
+  aes(y = netmig_irsc, x = reorder(county_state_name, desc(netmig_irsc)))
+) +
+  geom_bar(stat = "identity") +
+  labs(
+    title = "Netmigration by County, IRS 2021-22",
+    subtitle = "Top 20 largest gainers and losers"
+  ) +
+  scale_y_continuous(
+    name = "Netmigration",
+    limits = c(-120000, 120000),
+    breaks = seq(-120000, 120000, by = 20000)
+  ) +
+  xlab(" ") +
+  theme(
+    text = element_text(size = 14),
+    legend.title = element_blank(),
+    legend.key.size = unit(0.3, "in"),
+    legend.text = element_text(size = 9),
+    plot.title = element_text(size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 14, hjust = 0.5),
+    axis.title.x = element_text(size = 10),
+    axis.title.y = element_text(size = 10),
+    axis.text.x = element_text(size = 9),
+    axis.text.y = element_text(size = 8)
+  ) +
+  coord_flip()
+```
+
+## Map netmigration by county
+
+Map all netmigration by county
+
+-   Doesn't show much variation because the distribution is skewed by large counties (e.g. LA, Cook)
+
+```{r}
+# join creates a new version of the shapefile to leave the original intact
+counties_shp2 <- counties_shp %>%
+  left_join(in_out_irs_c)
+
+ggplot() +
+  geom_sf(data = counties_shp2, aes(fill = netmig_irsc), size = 0.1) +
+  coord_sf(crs = "epsg:5070") +
+  geom_segment(
+    aes(x = -2250000, y = 1050000, xend = -1500000, yend = 900000),
+    size = 0.2
+  ) +
+  geom_segment(
+    aes(x = -1500000, y = 900000, xend = -600000, yend = 400000),
+    size = 0.2
+  ) +
+  scale_fill_distiller(
+    name = ' ',
+    palette = 'RdBu',
+    direction = 1,
+    limits = c(-120000, 120000),
+    breaks = seq(-120000, 120000, by = 20000)
+  ) +
+  labs(title = "Netmigration IRS, 2021-22") +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    panel.background = element_blank(),
+    axis.line = element_blank(),
+    axis.text.x = element_blank(),
+    axis.text.y = element_blank(),
+    axis.ticks = element_blank(),
+    axis.title = element_blank(),
+    legend.key.size = unit(0.4, "in"),
+    legend.text = element_text(size = 9),
+    legend.title = element_text(size = 10),
+    plot.title = element_text(size = 20, hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    plot.margin = unit(c(1, 1, 1, 1), "points"),
+    strip.background = element_rect(fill = 'white'),
+    strip.text.x = element_text(size = 10)
+  )
+```
+
+## A different approach: map using deciles
+
+-   Split the counties in 10 equally sized groups, deciles, using ntile
+
+-   Code here creates the deciles
+
+```{r}
+
+in_out_irs_c1 <- in_out_irs_c %>%
+  mutate(netmig_dec = ntile(netmig_irsc, 10)) %>%
+  group_by(netmig_dec) %>%
+  mutate(min_dec = min(netmig_irsc), max_dec = max(netmig_irsc)) %>%
+  mutate(
+    min_max = paste0(as.character(min_dec), " to ", as.character(max_dec))
+  ) %>%
+  select(STATEFP, COUNTYFP, netmig_dec, min_dec, max_dec, min_max)
+
+
+in_out_irs_c1 %>%
+  ungroup() %>%
+  head() %>%
+  gt()
+```
+
+## Now map netmigration deciles
+
+```{r}
+# join creates a new version of the shapefile to leave the original intact
+counties_shp2 <- counties_shp %>%
+  left_join(in_out_irs_c1)
+
+ggplot() +
+  geom_sf(
+    data = counties_shp2,
+    aes(fill = fct_reorder(as.factor(min_max), netmig_dec)),
+    size = 0.1
+  ) +
+  coord_sf(crs = "epsg:5070") +
+  scale_fill_brewer(palette = "RdBu") +
+  geom_segment(
+    aes(x = -2250000, y = 1050000, xend = -1500000, yend = 900000),
+    size = 0.2
+  ) +
+  geom_segment(
+    aes(x = -1500000, y = 900000, xend = -600000, yend = 400000),
+    size = 0.2
+  ) +
+  labs(
+    title = "Netmigration IRS, 2021-2022",
+    subtitle = "Deciles",
+    fill = "  "
+  ) +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    panel.background = element_blank(),
+    axis.line = element_blank(),
+    axis.text.x = element_blank(),
+    axis.text.y = element_blank(),
+    axis.ticks = element_blank(),
+    axis.title = element_blank(),
+    legend.key.size = unit(0.2, "in"),
+    legend.text = element_text(size = 12),
+    legend.title = element_text(size = 10),
+    plot.title = element_text(size = 20, hjust = 0.5),
+    plot.subtitle = element_text(size = 15, hjust = 0.5),
+    plot.margin = unit(c(1, 1, 1, 1), "points"),
+    strip.background = element_rect(fill = 'white'),
+    strip.text.x = element_text(size = 10)
+  )
+```
+
+## County migration efficiency
+
+```{r}
+county_eff <- in_out_irs_c %>%
+  mutate(
+    totalflow_irsc = inflow_irsc + outflow_irsc,
+    mig_eff_irsc = if_else(
+      totalflow_irsc > 0,
+      (netmig_irsc / totalflow_irsc) * 100,
+      0
+    )
+  )
+
+county_eff %>%
+  select(STATEFP, COUNTYFP, inflow_irsc, outflow_irsc,
+         netmig_irsc, totalflow_irsc, mig_eff_irsc) %>%
+  head(10)
+
+county_eff_map <- counties_shp %>%
+  left_join(
+    county_eff,
+    by = c("STATEFP", "COUNTYFP")
+  )
+
+ggplot() +
+  geom_sf(
+    data = county_eff_map,
+    aes(fill = mig_eff_irsc),
+    size = 0.1
+  ) +
+  coord_sf(crs = "epsg:5070") +
+  scale_fill_gradient2(
+    low = "red",
+    mid = "white",
+    high = "blue",
+    midpoint = 0,
+    name = "Migration Efficiency"
+  ) +
+  labs(
+    title = "Migration Efficiency by County, IRS 2022-23"
+  ) +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    panel.background = element_blank(),
+    axis.line = element_blank(),
+    axis.text.x = element_blank(),
+    axis.text.y = element_blank(),
+    axis.ticks = element_blank(),
+    axis.title = element_blank(),
+    legend.key.size = unit(0.25, "in"),
+    legend.text = element_text(size = 8),
+    legend.title = element_text(size = 8),
+    plot.title = element_text(size = 14, hjust = 0.5)
+  )
+```
+
+The county map shows the overall balance between migration inflows and outflows. Positive netmigration indicates that more people entered a county than left, while the negative shows that more people left rather than entered.
+
+With this being said, migration efficiency provides a standardized measure of county migration by comparing netmigration to the total amount of migration occurring in each country. Positive values indicate that inflows exceed outflows, in the meanwhil negative values indicate that the outflows exceed. Unlike the raw netmigration, migration efficiency shows to be easier to compare counties with different amount of total migration becayse the measure represents the balance of migration relative to total migration flow. 
