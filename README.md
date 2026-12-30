@@ -1,6 +1,6 @@
 # U.S. Internal Migration, 2022–23
 
-Two connected analyses of where Americans moved, how much those moves redistributed population, and how the patterns differ by education. Completed for GEOG 456 (Internal Migration) at the University of Washington.
+Two connected analyses of where Americans moved, how much those moves redistributed population, and how the patterns differ by education.
 
 ## Reports
 
